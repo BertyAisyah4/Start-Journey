@@ -1,23 +1,23 @@
-cat > nana.sh <<'EOF'
+rm -f start.sh nana.sh
+
+cat > start.sh <<'EOF'
 #!/usr/bin/env bash
 set -u
 set -o pipefail
 
-OK_STEPS=()
-FAIL_STEPS=()
+die() {
+    echo
+    echo "[FAIL] $*"
+    exit 1
+}
 
-step_ok(){ OK_STEPS+=("OK - $1"); }
-step_fail(){ FAIL_STEPS+=("FAIL - $1"); echo "[!] $1"; }
+ok() {
+    echo "[OK] $*"
+}
 
-[ "$(id -u)" -eq 0 ] || { echo "Jalankan sebagai root!"; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "Run as root"
 
 echo "===> Installer Xray + Cloudflare Tunnel"
-
-OS_ID="unknown"
-if [ -r /etc/os-release ]; then
-    . /etc/os-release
-    OS_ID="${ID:-unknown}"
-fi
 
 read -r -p "Masukkan nama instance [xray-1]: " INST_NAME
 INST_NAME=${INST_NAME:-xray-1}
@@ -29,44 +29,57 @@ XRAY_PORT=${XRAY_PORT:-10000}
 
 case "$XRAY_PORT" in
     ''|*[!0-9]*)
-        echo "Port harus angka."
-        exit 1
+        die "Port harus angka"
         ;;
 esac
 
 read -r -p "Masukkan Token CF Tunnel, kosongkan jika skip: " CF_TOKEN
 
 CONF_DIR="/opt/${INST_NAME}"
-CF_CONT_NAME="cloud-${INST_NAME}"
+CF_NAME="cloud-${INST_NAME}"
 
 echo
-echo "===> Cleanup sisa lama..."
-docker rm -f "$INST_NAME" "$CF_CONT_NAME" xray cloud cimori cloud-cimori cloud-xray >/dev/null 2>&1 || true
+echo "===> Cleanup total"
+
+docker rm -f "$INST_NAME" "$CF_NAME" xray cloud cimori cloud-cimori xray-1 cloud-xray-1 >/dev/null 2>&1 || true
 docker network rm edge >/dev/null 2>&1 || true
+
 rm -rf "$CONF_DIR"
 mkdir -p "$CONF_DIR"
-step_ok "Cleanup done"
+
+ok "Cleanup done"
 
 echo
-echo "===> Install base tools..."
+echo "===> Detect OS"
+
+OS_ID="unknown"
+if [ -r /etc/os-release ]; then
+    . /etc/os-release
+    OS_ID="${ID:-unknown}"
+fi
+
+echo "OS_ID=$OS_ID"
+
+echo
+echo "===> Install dependency + Docker"
 
 if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -y
-    apt-get install -y curl ca-certificates ufw
+    apt-get update -y || die "apt update failed"
+    apt-get install -y curl ca-certificates ufw || die "apt install base failed"
 
     ufw allow 22/tcp || true
     ufw allow "${XRAY_PORT}/tcp" || true
     yes | ufw enable || true
 
     if ! command -v docker >/dev/null 2>&1; then
-        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-        sh /tmp/get-docker.sh || { step_fail "Docker install failed via get.docker.com"; exit 1; }
+        curl -fsSL https://get.docker.com -o /tmp/get-docker.sh || die "download docker installer failed"
+        sh /tmp/get-docker.sh || die "docker install failed"
     fi
 
-    step_ok "Base Tools Debian/Ubuntu"
+    ok "Debian/Ubuntu dependency done"
 
-elif [[ "$OS_ID" =~ ^(almalinux|rocky|rhel|centos|ol)$ ]] && command -v yum >/dev/null 2>&1; then
-    yum install -y epel-release yum-utils curl ca-certificates firewalld || true
+elif command -v yum >/dev/null 2>&1; then
+    yum install -y ca-certificates firewalld --allowerasing --nobest || true
 
     systemctl enable --now firewalld >/dev/null 2>&1 || true
 
@@ -74,66 +87,49 @@ elif [[ "$OS_ID" =~ ^(almalinux|rocky|rhel|centos|ol)$ ]] && command -v yum >/de
         firewall-cmd --permanent --add-service=ssh >/dev/null 2>&1 || true
         firewall-cmd --permanent --add-port="${XRAY_PORT}/tcp" >/dev/null 2>&1 || true
         firewall-cmd --reload >/dev/null 2>&1 || true
-        step_ok "firewalld active, port opened"
+        ok "firewalld active, port opened"
     else
-        step_ok "firewalld not running, skipped"
+        ok "firewalld skipped"
     fi
+
+    REL="$(rpm -E '%rhel' 2>/dev/null | tr -cd '0-9')"
+    [ -n "$REL" ] || REL="9"
 
     rm -f /etc/yum.repos.d/docker-ce.repo
-    yum-config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
 
-    yum install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin --allowerasing --nobest || {
-        step_fail "Docker yum install failed"
-        exit 1
-    }
+    cat > /etc/yum.repos.d/docker-ce.repo <<REPO
+[docker-ce-stable]
+name=Docker CE Stable
+baseurl=https://download.docker.com/linux/centos/${REL}/\$basearch/stable
+enabled=1
+gpgcheck=0
+repo_gpgcheck=0
+REPO
 
-    step_ok "Base Tools Alma/RHEL/Rocky via yum"
+    yum clean metadata >/dev/null 2>&1 || true
+    yum makecache --disablerepo='*' --enablerepo=docker-ce-stable -y || true
 
-elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y curl ca-certificates firewalld dnf-plugins-core || true
+    yum install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin --allowerasing --nobest || die "Docker yum install failed"
 
-    systemctl enable --now firewalld >/dev/null 2>&1 || true
-
-    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
-        firewall-cmd --permanent --add-service=ssh >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-port="${XRAY_PORT}/tcp" >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-        step_ok "firewalld active, port opened"
-    else
-        step_ok "firewalld not running, skipped"
-    fi
-
-    dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
-    dnf install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin --allowerasing --nobest || {
-        step_fail "Docker dnf install failed"
-        exit 1
-    }
-
-    step_ok "Base Tools DNF fallback"
+    ok "RHEL/Alma/Rocky dependency done"
 
 else
-    echo "OS/Package manager tidak didukung!"
-    exit 1
+    die "OS/package manager tidak didukung"
 fi
 
 echo
-echo "===> Start Docker..."
-systemctl enable --now docker >/dev/null 2>&1 || {
-    step_fail "docker.service gagal start"
-    exit 1
-}
+echo "===> Start Docker"
 
-docker version >/dev/null 2>&1 || {
-    step_fail "docker command tidak jalan"
-    exit 1
-}
+systemctl daemon-reload >/dev/null 2>&1 || true
+systemctl enable --now docker >/dev/null 2>&1 || die "docker.service gagal start"
+docker version >/dev/null 2>&1 || die "docker command tidak jalan"
 
-step_ok "Docker ready"
+ok "Docker ready"
 
 echo
-echo "===> Write Xray config..."
+echo "===> Write Xray config"
 
-cat > "${CONF_DIR}/config.json" <<INNER_EOF
+cat > "${CONF_DIR}/config.json" <<JSON
 {
   "inbounds": [
     {
@@ -161,51 +157,46 @@ cat > "${CONF_DIR}/config.json" <<INNER_EOF
     }
   ]
 }
-INNER_EOF
+JSON
 
-step_ok "Xray Configuration $INST_NAME"
+test -s "${CONF_DIR}/config.json" || die "config.json gagal dibuat"
+
+ok "Xray config ready"
 
 echo
-echo "===> Run Docker containers..."
+echo "===> Run containers"
 
 docker network create edge >/dev/null 2>&1 || true
 
 docker run -d --name "$INST_NAME" --restart always --network edge -p "${XRAY_PORT}:${XRAY_PORT}" -v "${CONF_DIR}:/etc/xray:ro,Z" teddysun/xray:latest || {
-    step_fail "Xray container failed"
     docker logs "$INST_NAME" 2>/dev/null || true
-    exit 1
+    die "Xray container failed"
 }
 
-step_ok "Xray Container Started $INST_NAME"
+ok "Xray container started"
 
 if [ -n "$CF_TOKEN" ]; then
-    docker run -d --name "$CF_CONT_NAME" --restart always --network edge cloudflare/cloudflared:latest tunnel --no-autoupdate run --token "$CF_TOKEN" || {
-        step_fail "Cloudflare Tunnel container failed"
-        docker logs "$CF_CONT_NAME" 2>/dev/null || true
-        exit 1
+    docker run -d --name "$CF_NAME" --restart always --network edge cloudflare/cloudflared:latest tunnel --no-autoupdate run --token "$CF_TOKEN" || {
+        docker logs "$CF_NAME" 2>/dev/null || true
+        die "Cloudflare Tunnel container failed"
     }
 
-    step_ok "Cloudflare Tunnel Started $CF_CONT_NAME"
+    ok "Cloudflare Tunnel started"
 else
-    step_ok "Cloudflare Tunnel skipped"
+    ok "Cloudflare Tunnel skipped"
 fi
 
 echo
 echo "==================== SUMMARY ===================="
-printf '%s\n' "${OK_STEPS[@]}"
-if [ "${#FAIL_STEPS[@]}" -gt 0 ]; then
-    printf '%s\n' "${FAIL_STEPS[@]}"
-fi
-echo "================================================="
 echo "Instance : $INST_NAME"
 echo "Port     : $XRAY_PORT"
 echo "Config   : $CONF_DIR/config.json"
 echo "WS Path  : /ws"
 echo "Password : qodrat"
-echo "Docker Network : edge"
+echo "Network  : edge"
 echo "================================================="
 docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 EOF
 
-chmod +x nana.sh
-bash -n nana.sh && ./nana.sh
+chmod +x start.sh
+bash -n start.sh && ./start.sh
